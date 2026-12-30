@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.env/
+build/
+dist/
+*.so
+
+# Generated reports & output
+sample_output/
+*.xlsx
+*.bak
+
+# IDE / editor
+.idea/
+.vscode/
+.vs/
+*.swp
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
