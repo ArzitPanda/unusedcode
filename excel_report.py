@@ -3,10 +3,13 @@
 Excel report generator for scanner results.
 
 Produces a single .xlsx workbook with these organized sheets:
-  1. Overview      — summary counts + scan metadata
-  2. Dead Code     — unused declarations/imports with code snippets
-  3. Commented Code— commented-out code with snippets
-  4. PII / Secrets — sensitive data findings (masked evidence)
+  1. Overview             — summary counts + scan metadata
+  2. Dead Code            — unused declarations/imports with code snippets
+  3. Commented Code       — commented-out code with snippets
+  4. PII / Secrets        — sensitive data findings (masked evidence)
+  5. Charts               — native Excel bar/pie charts (graphical summary)
+  6. File Distribution    — findings grouped per source file
+  7. Package Distribution — findings grouped per package/folder
 
 Styling: branded header bar, frozen panes, auto-filter, conditional
 formatting (severity/confidence colour bands), wrapped snippet cells with a
@@ -15,9 +18,11 @@ monospace font, and column auto-width.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.chart import BarChart, PieChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -59,6 +64,33 @@ SEVERITY_FILL = {
     "Medium": SEVERITY_MED,
     "Low": SEVERITY_LOW,
 }
+
+
+def _package_of(filepath: str) -> str:
+    """Return the top-level package/directory name of a file path.
+
+    For Java (`src/main/java/com/example/X.java`) this yields the package root
+    (e.g. `com.example`); for flat projects it yields the top folder (or
+    `<root>` for files at the project root). Kept simple and heuristic.
+    """
+    parts = Path(filepath).parts
+    if len(parts) <= 1:
+        return "<root>"
+    # If it looks like a Java/Maven package path, collapse to package root.
+    path_str = filepath.replace("\\", "/")
+    markers = ("/src/main/java/", "/src/test/java/", "/src/main/kotlin/")
+    for marker in markers:
+        if marker in path_str:
+            after = path_str.split(marker, 1)[1]
+            pkg_parts = after.split("/")[:-1]  # drop the file name
+            if pkg_parts:
+                return ".".join(pkg_parts)
+            return "<default>"
+    # Otherwise use the first meaningful directory component.
+    for part in parts[:-1]:
+        if part not in {"src", "main", "java", "test", "lib", "app"}:
+            return part
+    return parts[0] if len(parts) > 1 else "<root>"
 
 
 def _style_header(ws, headers: list[str]) -> None:
@@ -262,9 +294,157 @@ def generate_excel(result: ScanResult, output_path: Path,
                 sev.font = BOLD
     _autosize(ws, {1: 16, 2: 30, 3: 40, 4: 8, 5: 8, 6: 12, 7: 12, 8: 36, 9: 48})
 
+    _add_charts_sheet(wb, result)
+    _add_file_distribution_sheet(wb, result)
+    _add_package_distribution_sheet(wb, result)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
     return output_path
+
+
+# --------------------------------------------------------------------------- #
+# Charts & distribution sheets
+# --------------------------------------------------------------------------- #
+def _write_label_value(ws, row: int, label: str, value: int,
+                       label_font: Font | None = None,
+                       value_font: Font | None = None) -> int:
+    """Write a two-column (label, value) row; returns the next row index."""
+    c1 = ws.cell(row=row, column=1, value=label)
+    c2 = ws.cell(row=row, column=2, value=value)
+    c1.font = label_font or BODY_FONT
+    c2.font = value_font or BOLD
+    c2.alignment = CENTER
+    return row + 1
+
+
+def _add_charts_sheet(wb: Workbook, result: ScanResult) -> None:
+    ws = wb.create_sheet("Charts")
+    ws.sheet_view.showGridLines = False
+    _title_row(ws, "Graphical Summary", 2)
+
+    # --- Data block 1: total findings by category (for bar chart) ---
+    ws.cell(row=3, column=1, value="Category").font = HEADER_FONT
+    ws.cell(row=3, column=1).fill = HEADER_FILL
+    ws.cell(row=3, column=2, value="Count").font = HEADER_FONT
+    ws.cell(row=3, column=2).fill = HEADER_FILL
+
+    totals = [
+        ("Dead Code", len(result.dead_code)),
+        ("Commented Code", len(result.commented_code)),
+        ("PII / Secrets", len(result.pii)),
+    ]
+    r = 4
+    for label, value in totals:
+        r = _write_label_value(ws, r, label, value)
+
+    # Bar chart for totals
+    bar = BarChart()
+    bar.type = "col"
+    bar.style = 10
+    bar.title = "Findings by Category"
+    bar.y_axis.title = "Count"
+    bar.x_axis.title = "Category"
+    data = Reference(ws, min_col=2, min_row=3, max_row=3 + len(totals))
+    cats = Reference(ws, min_col=1, min_row=4, max_row=3 + len(totals))
+    bar.add_data(data, titles_from_data=True)
+    bar.set_categories(cats)
+    bar.width = 14
+    bar.height = 9
+    ws.add_chart(bar, "E3")
+
+    # --- Data block 2: dead code by confidence (pie) ---
+    start = r + 2
+    ws.cell(row=start, column=1, value="Dead Code by Confidence").font = HEADER_FONT
+    ws.cell(row=start, column=1).fill = PatternFill("solid", fgColor=BRAND_LIGHT)
+    ws.cell(row=start + 1, column=1, value="Confidence").font = BOLD
+    ws.cell(row=start + 1, column=2, value="Count").font = BOLD
+    conf = Counter(f.confidence for f in result.dead_code)
+    rr = start + 2
+    for label, value in sorted(conf.items()):
+        rr = _write_label_value(ws, rr, label, value)
+
+    if conf:
+        pie = PieChart()
+        pie.title = "Dead Code Confidence"
+        pie.add_data(Reference(ws, min_col=2, min_row=start + 1,
+                               max_row=start + 1 + len(conf)),
+                     titles_from_data=True)
+        pie.set_categories(Reference(ws, min_col=1, min_row=start + 2,
+                                     max_row=start + 1 + len(conf)))
+        pie.width = 11
+        pie.height = 9
+        ws.add_chart(pie, "E18")
+
+    # --- Data block 3: PII by severity (pie) ---
+    start2 = rr + 2
+    ws.cell(row=start2, column=1, value="PII by Severity").font = HEADER_FONT
+    ws.cell(row=start2, column=1).fill = PatternFill("solid", fgColor="B03A2E")
+    ws.cell(row=start2 + 1, column=1, value="Severity").font = BOLD
+    ws.cell(row=start2 + 1, column=2, value="Count").font = BOLD
+    sev = Counter(getattr(f, "severity", "") or "Unknown" for f in result.pii)
+    rr2 = start2 + 2
+    for label, value in sorted(sev.items()):
+        rr2 = _write_label_value(ws, rr2, label, value)
+
+    if sev:
+        pie2 = PieChart()
+        pie2.title = "PII Severity"
+        pie2.add_data(Reference(ws, min_col=2, min_row=start2 + 1,
+                                max_row=start2 + 1 + len(sev)),
+                      titles_from_data=True)
+        pie2.set_categories(Reference(ws, min_col=1, min_row=start2 + 2,
+                                      max_row=start2 + 1 + len(sev)))
+        pie2.width = 11
+        pie2.height = 9
+        ws.add_chart(pie2, "E33")
+
+    ws.column_dimensions["A"].width = 26
+    ws.column_dimensions["B"].width = 12
+
+
+def _add_file_distribution_sheet(wb: Workbook, result: ScanResult) -> None:
+    ws = wb.create_sheet("File Distribution")
+    headers = ["File", "Dead Code", "Commented Code", "PII / Secrets", "Total"]
+    _style_header(ws, headers)
+
+    counter: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    for f in result.dead_code:
+        counter[f.file][0] += 1
+    for f in result.commented_code:
+        counter[f.file][1] += 1
+    for f in result.pii:
+        counter[f.file][2] += 1
+
+    rows = sorted(
+        ((file, dead, comment, pii, dead + comment + pii)
+         for file, (dead, comment, pii) in counter.items()),
+        key=lambda row: -row[4],
+    )
+    _write_rows(ws, [[f, d, c, p, t] for f, d, c, p, t in rows])
+    _autosize(ws, {1: 50, 2: 12, 3: 16, 4: 14, 5: 10})
+
+
+def _add_package_distribution_sheet(wb: Workbook, result: ScanResult) -> None:
+    ws = wb.create_sheet("Package Distribution")
+    headers = ["Package", "Dead Code", "Commented Code", "PII / Secrets", "Total"]
+    _style_header(ws, headers)
+
+    counter: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    for f in result.dead_code:
+        counter[_package_of(f.file)][0] += 1
+    for f in result.commented_code:
+        counter[_package_of(f.file)][1] += 1
+    for f in result.pii:
+        counter[_package_of(f.file)][2] += 1
+
+    rows = sorted(
+        ((pkg, dead, comment, pii, dead + comment + pii)
+         for pkg, (dead, comment, pii) in counter.items()),
+        key=lambda row: -row[4],
+    )
+    _write_rows(ws, [[p, d, c, pii, t] for p, d, c, pii, t in rows])
+    _autosize(ws, {1: 40, 2: 12, 3: 16, 4: 14, 5: 10})
 
 
 if __name__ == "__main__":

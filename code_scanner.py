@@ -963,12 +963,23 @@ def _collect_source_files(root_dir: Path, include_tests: bool) -> list[Path]:
 
 def scan_project(root_dir: Path, include_tests: bool = False,
                  include_pii: bool = True, mask_pii: bool = True,
-                 progress=None) -> ScanResult:
-    """Scan a project for dead code, commented code and PII.
+                 scan_dead_code: bool = True, scan_commented: bool = True,
+                 scan_pii: bool | None = None, progress=None) -> ScanResult:
+    """Scan a project for dead code, commented code and/or PII.
+
+    The three categories can be toggled independently:
+      * `scan_dead_code`  - analyze unused declarations & imports (AST).
+      * `scan_commented`  - detect commented-out ("zombie") code.
+      * `scan_pii`        - detect PII & secrets.
+    `include_pii` is retained as a backward-compatible alias for `scan_pii`
+    (when `scan_pii` is None).
 
     `progress` is an optional callable `progress(message: str, done: int,
     total: int)` invoked as scanning advances, used for live logs + ETA.
     """
+    if scan_pii is None:
+        scan_pii = include_pii
+
     def _emit(message: str, done: int = 0, total: int = 0) -> None:
         if progress is not None:
             progress(message, done, total)
@@ -976,6 +987,10 @@ def scan_project(root_dir: Path, include_tests: bool = False,
     files = _collect_source_files(root_dir, include_tests)
     total_files = len(files)
     _emit(f"Discovered {total_files} source file(s).", 0, total_files)
+
+    # Count how many phases will run, for accurate progress reporting.
+    active_phases = sum([scan_dead_code, scan_commented, scan_pii])
+    phase_index = 0
 
     all_symbols: list[Symbol] = []
     global_refs: Counter[tuple[str, str]] = Counter()
@@ -993,35 +1008,38 @@ def scan_project(root_dir: Path, include_tests: bool = False,
             parser_cache[language] = parser
         return parser_cache[language]
 
-    _emit("Phase 1/3: analyzing declarations & references…", 0, total_files)
-    for idx, path in enumerate(files, start=1):
-        relpath = str(path.relative_to(root_dir))
-        language = LANGUAGES.get(path.suffix.lower())
-        if language is None:
-            # Not an AST-scannable language (e.g. .yml/.json); still counted
-            # for the overall file set, but skipped in this phase.
-            continue
+    # ------------------------------------------------------------------ #
+    # Phase 1: dead code (declarations, references, imports)
+    # ------------------------------------------------------------------ #
+    if scan_dead_code:
+        phase_index += 1
+        _emit(f"Phase {phase_index}/{active_phases}: analyzing declarations & references…",
+              0, total_files)
+        for idx, path in enumerate(files, start=1):
+            relpath = str(path.relative_to(root_dir))
+            language = LANGUAGES.get(path.suffix.lower())
+            if language is None:
+                continue
 
-        _emit(f"Scanning {relpath}", idx, total_files)
-        try:
-            source = path.read_bytes()
-            parser = get_parser_for(language)
-            tree = parser.parse(source)
-        except Exception as exc:
-            print(f"Warning: could not parse {path}: {exc}", file=sys.stderr)
-            continue
+            _emit(f"Scanning {relpath}", idx, total_files)
+            try:
+                source = path.read_bytes()
+                parser = get_parser_for(language)
+                tree = parser.parse(source)
+            except Exception as exc:
+                print(f"Warning: could not parse {path}: {exc}", file=sys.stderr)
+                continue
 
-        files_scanned += 1
-        syms = declaration_symbols(tree.root_node, source, language, relpath)
-        all_symbols.extend(syms)
-        # capture snippet per symbol location
-        for s in syms:
-            snippet_by_symbol[s.key] = _line_snippet(source, s.line)
-        global_refs.update(identifier_references(tree.root_node, source, language))
-        framework_symbols.update(collect_framework_symbols(tree.root_node, source, language))
-        import_findings.extend(
-            detect_unused_imports(tree.root_node, source, language, relpath)
-        )
+            files_scanned += 1
+            syms = declaration_symbols(tree.root_node, source, language, relpath)
+            all_symbols.extend(syms)
+            for s in syms:
+                snippet_by_symbol[s.key] = _line_snippet(source, s.line)
+            global_refs.update(identifier_references(tree.root_node, source, language))
+            framework_symbols.update(collect_framework_symbols(tree.root_node, source, language))
+            import_findings.extend(
+                detect_unused_imports(tree.root_node, source, language, relpath)
+            )
 
     definitions_by_name: Counter[str] = Counter(s.name for s in all_symbols)
     # Count of definitions per (scope, name) for scoped symbols.
@@ -1105,12 +1123,29 @@ def scan_project(root_dir: Path, include_tests: bool = False,
     findings.extend(import_findings)
     findings.sort(key=lambda f: (f.language, f.file, f.line, f.name))
 
-    _emit("Phase 2/3: detecting commented-out code…", total_files, total_files)
-    commented = detect_commented_code_files(files, root_dir, include_tests, _emit)
+    # Optional: clear findings if dead-code scan was disabled.
+    if not scan_dead_code:
+        findings = []
+        import_findings = []
 
+    # ------------------------------------------------------------------ #
+    # Phase 2: commented-out code
+    # ------------------------------------------------------------------ #
+    commented: list[CommentedCodeFinding] = []
+    if scan_commented:
+        phase_index += 1
+        _emit(f"Phase {phase_index}/{active_phases}: detecting commented-out code…",
+              total_files, total_files)
+        commented = detect_commented_code_files(files, root_dir, include_tests, _emit)
+
+    # ------------------------------------------------------------------ #
+    # Phase 3: PII & secrets
+    # ------------------------------------------------------------------ #
     pii: list[PiiFinding] = []
-    if include_pii:
-        _emit("Phase 3/3: scanning for PII & secrets…", total_files, total_files)
+    if scan_pii:
+        phase_index += 1
+        _emit(f"Phase {phase_index}/{active_phases}: scanning for PII & secrets…",
+              total_files, total_files)
         from pii_detector import scan_directory
         pii = scan_directory(root_dir, include_tests, mask=mask_pii, progress=_emit)
 

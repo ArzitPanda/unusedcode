@@ -133,14 +133,24 @@ class DeadCodeGUI:
         opts.pack(fill="x", pady=(10, 0))
 
         self.include_tests_var = tk.BooleanVar(value=False)
-        self.include_pii_var = tk.BooleanVar(value=True)
+        self.scan_dead_var = tk.BooleanVar(value=True)
+        self.scan_comment_var = tk.BooleanVar(value=True)
+        self.scan_pii_var = tk.BooleanVar(value=True)
         self.mask_pii_var = tk.BooleanVar(value=True)
+
         ttk.Checkbutton(opts, text="Include test/spec directories",
                         variable=self.include_tests_var).pack(side="left")
-        ttk.Checkbutton(opts, text="Scan for PII / secrets",
-                        variable=self.include_pii_var).pack(side="left", padx=16)
-        ttk.Checkbutton(opts, text="Mask PII values in results",
-                        variable=self.mask_pii_var).pack(side="left", padx=16)
+
+        # Scan-category group
+        ttk.Label(opts, text="Scan:").pack(side="left", padx=(20, 4))
+        ttk.Checkbutton(opts, text="Dead code",
+                        variable=self.scan_dead_var).pack(side="left", padx=4)
+        ttk.Checkbutton(opts, text="Commented code",
+                        variable=self.scan_comment_var).pack(side="left", padx=4)
+        ttk.Checkbutton(opts, text="PII / secrets",
+                        variable=self.scan_pii_var).pack(side="left", padx=4)
+        ttk.Checkbutton(opts, text="Mask PII values",
+                        variable=self.mask_pii_var).pack(side="left", padx=(16, 4))
 
         self.scan_btn = ttk.Button(frame, text="▶  Scan Now",
                                    style="Accent.TButton", command=self._start_scan)
@@ -356,8 +366,18 @@ class DeadCodeGUI:
         self._scan_started_at = time.monotonic()
 
         include_tests = self.include_tests_var.get()
-        include_pii = self.include_pii_var.get()
+        scan_dead = self.scan_dead_var.get()
+        scan_comment = self.scan_comment_var.get()
+        scan_pii = self.scan_pii_var.get()
         mask_pii = self.mask_pii_var.get()
+
+        if not (scan_dead or scan_comment or scan_pii):
+            messagebox.showwarning(
+                "Nothing selected",
+                "Select at least one scan category (dead code, commented code, or PII).")
+            self.scan_btn.config(state="normal", text="▶  Scan Now")
+            self.status_var.set("Ready.")
+            return
 
         def on_progress(message: str, done: int, total: int) -> None:
             # Called from the worker thread; marshal to the UI thread.
@@ -370,8 +390,10 @@ class DeadCodeGUI:
                 result = scan_project(
                     root,
                     include_tests,
-                    include_pii,
                     mask_pii=mask_pii,
+                    scan_dead_code=scan_dead,
+                    scan_commented=scan_comment,
+                    scan_pii=scan_pii,
                     progress=on_progress,
                 )
             except Exception as exc:
