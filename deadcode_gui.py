@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from code_scanner import ScanResult, scan_project
+from code_scanner import ScanCancelled, ScanResult, scan_project
 from excel_report import generate_excel
 from html_report import generate_html
 
@@ -35,6 +35,7 @@ class DeadCodeGUI:
         self.root = root
         self.result: ScanResult | None = None
         self.scan_thread: threading.Thread | None = None
+        self.cancel_event: threading.Event | None = None
 
         self._configure_window()
         self._build_styles()
@@ -155,6 +156,9 @@ class DeadCodeGUI:
         self.scan_btn = ttk.Button(frame, text="▶  Scan Now",
                                    style="Accent.TButton", command=self._start_scan)
         self.scan_btn.pack(side="right")
+        self.cancel_btn = ttk.Button(frame, text="Stop", command=self._cancel_scan,
+                                     state="disabled")
+        self.cancel_btn.pack(side="right", padx=6)
         self.html_btn = ttk.Button(frame, text="Export HTML",
                                    command=self._export_html, state="disabled")
         self.html_btn.pack(side="right", padx=6)
@@ -359,11 +363,13 @@ class DeadCodeGUI:
         self.scan_btn.config(state="disabled", text="⏳ Scanning…")
         self.export_btn.config(state="disabled")
         self.html_btn.config(state="disabled")
+        self.cancel_btn.config(state="normal")
         self.status_var.set("Scanning…")
         self._log("Scan started.")
         self.progress.config(value=0)
         self.eta_var.set("")
         self._scan_started_at = time.monotonic()
+        self.cancel_event = threading.Event()
 
         include_tests = self.include_tests_var.get()
         scan_dead = self.scan_dead_var.get()
@@ -386,6 +392,7 @@ class DeadCodeGUI:
             self._update_progress(done, total)
 
         def worker() -> None:
+            cancel_event = self.cancel_event
             try:
                 result = scan_project(
                     root,
@@ -395,7 +402,11 @@ class DeadCodeGUI:
                     scan_commented=scan_comment,
                     scan_pii=scan_pii,
                     progress=on_progress,
+                    cancel_event=cancel_event,
                 )
+            except ScanCancelled:
+                self.root.after(0, self._scan_cancelled)
+                return
             except Exception as exc:
                 self.root.after(0, self._scan_error, exc)
                 return
@@ -404,8 +415,24 @@ class DeadCodeGUI:
         self.scan_thread = threading.Thread(target=worker, daemon=True)
         self.scan_thread.start()
 
+    def _cancel_scan(self) -> None:
+        """User pressed Stop: set the cancellation event; the worker will abort."""
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        self.status_var.set("Cancelling…")
+        self._log("Cancellation requested…")
+        self.cancel_btn.config(state="disabled")
+
+    def _scan_cancelled(self) -> None:
+        self.scan_btn.config(state="normal", text="▶  Scan Now")
+        self.cancel_btn.config(state="disabled")
+        self.status_var.set("Scan cancelled.")
+        self._log("Scan cancelled by user.")
+        self.eta_var.set("Cancelled")
+
     def _scan_error(self, exc: Exception) -> None:
         self.scan_btn.config(state="normal", text="▶  Scan Now")
+        self.cancel_btn.config(state="disabled")
         self.status_var.set("Scan failed.")
         self._log(f"ERROR: {exc}")
         messagebox.showerror("Scan error", str(exc))
@@ -413,6 +440,7 @@ class DeadCodeGUI:
     def _scan_done(self, result: ScanResult) -> None:
         self.result = result
         self.scan_btn.config(state="normal", text="▶  Scan Now")
+        self.cancel_btn.config(state="disabled")
         if result.dead_code or result.commented_code or result.pii:
             self.export_btn.config(state="normal")
             self.html_btn.config(state="normal")

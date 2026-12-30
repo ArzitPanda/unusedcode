@@ -494,11 +494,13 @@ def detect_pii(source: str, relpath: str, mask: bool = True) -> list[PiiFinding]
 
 
 def scan_directory(root_dir: Path, include_tests: bool = False,
-                   mask: bool = True, progress=None) -> list[PiiFinding]:
+                   mask: bool = True, progress=None,
+                   cancel_check=None) -> list[PiiFinding]:
     """Scan every text-ish file under `root_dir` for PII/secrets.
 
     `progress` is an optional `progress(message, done, total)` callback used by
-    the GUI for live logging / ETA.
+    the GUI for live logging / ETA. `cancel_check` is an optional zero-arg
+    callable that raises when the user aborts the scan.
     """
     from code_scanner import SKIP_DIRS, TEST_DIRS, TEXT_SUFFIXES
 
@@ -519,6 +521,8 @@ def scan_directory(root_dir: Path, include_tests: bool = False,
     all_findings: list[PiiFinding] = []
     total = len(files)
     for idx, path in enumerate(files, start=1):
+        if cancel_check is not None:
+            cancel_check()
         relpath = str(path.relative_to(root_dir))
         if progress is not None:
             progress(f"Scanning for secrets: {relpath}", idx, total)

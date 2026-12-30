@@ -14,8 +14,11 @@ commented-code detection and a structured result model.
 
 from __future__ import annotations
 
+import os
 import sys
+import threading
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -164,6 +167,11 @@ class ScanResult:
     pii: list[PiiFinding]
     files_scanned: int
     total_declarations: int = 0
+
+
+class ScanCancelled(Exception):
+    """Raised internally when the user cancels an in-progress scan."""
+    pass
 
 
 # --------------------------------------------------------------------------- #
@@ -921,11 +929,18 @@ def _detect_commented_code_in_file(path: Path, root_dir: Path,
 
 def detect_commented_code_files(files: list[Path], root_dir: Path,
                                 include_tests: bool,
-                                progress=None) -> list[CommentedCodeFinding]:
-    """Detect commented code across a pre-collected `files` list (with progress)."""
+                                progress=None,
+                                cancel_check=None) -> list[CommentedCodeFinding]:
+    """Detect commented code across a pre-collected `files` list (with progress).
+
+    `cancel_check` is an optional zero-arg callable that raises `ScanCancelled`
+    when the user aborts, so long phases can stop promptly.
+    """
     findings: list[CommentedCodeFinding] = []
     total = len(files)
     for idx, path in enumerate(files, start=1):
+        if cancel_check is not None:
+            cancel_check()
         relpath = str(path.relative_to(root_dir))
         if progress is not None:
             progress(f"Checking comments: {relpath}", idx, total)
@@ -961,10 +976,53 @@ def _collect_source_files(root_dir: Path, include_tests: bool) -> list[Path]:
     return files
 
 
+# Thread-local parser cache. tree-sitter `Parser` instances are NOT safe to
+# share across threads, so each worker thread gets its own parser per language.
+_parser_tls = threading.local()
+
+
+def _get_parser_threadsafe(language: str) -> Any:
+    cache = getattr(_parser_tls, "cache", None)
+    if cache is None:
+        cache = {}
+        _parser_tls.cache = cache
+    if language not in cache:
+        lang = _get_language(language)
+        cache[language] = _TreeSitterParser(lang)
+    return cache[language]
+
+
+def _analyze_file(path: Path, root_dir: Path, language: str):
+    """Analyze a single source file's AST. Called from worker threads.
+
+    Returns a tuple:
+        (syms, snippet_map, refs_counter, framework_set, import_findings)
+    or None if the file could not be parsed.
+    """
+    relpath = str(path.relative_to(root_dir))
+    try:
+        source = path.read_bytes()
+        parser = _get_parser_threadsafe(language)
+        tree = parser.parse(source)
+    except Exception as exc:
+        print(f"Warning: could not parse {path}: {exc}", file=sys.stderr)
+        return None
+
+    syms = declaration_symbols(tree.root_node, source, language, relpath)
+    snippet_map = {s.key: _line_snippet(source, s.line) for s in syms}
+    refs = identifier_references(tree.root_node, source, language)
+    framework = collect_framework_symbols(tree.root_node, source, language)
+    imports = detect_unused_imports(tree.root_node, source, language, relpath)
+    return (syms, snippet_map, refs, framework, imports)
+
+
 def scan_project(root_dir: Path, include_tests: bool = False,
                  include_pii: bool = True, mask_pii: bool = True,
                  scan_dead_code: bool = True, scan_commented: bool = True,
-                 scan_pii: bool | None = None, progress=None) -> ScanResult:
+                 scan_pii: bool | None = None, progress=None,
+                 cancel_event: threading.Event | None = None,
+                 max_workers: int = 0,
+                 use_multiprocessing: bool = False) -> ScanResult:
     """Scan a project for dead code, commented code and/or PII.
 
     The three categories can be toggled independently:
@@ -976,9 +1034,23 @@ def scan_project(root_dir: Path, include_tests: bool = False,
 
     `progress` is an optional callable `progress(message: str, done: int,
     total: int)` invoked as scanning advances, used for live logs + ETA.
+
+    `cancel_event` (optional threading.Event) - when set, the scan aborts as
+    soon as possible and raises `ScanCancelled`.
+
+    `max_workers` - worker count for parallel file parsing (0 = auto = CPU count).
+
+    `use_multiprocessing` - if True, parse files in separate processes via
+    ProcessPoolExecutor (true multi-core, bypasses the GIL). This is the
+    recommended mode for large projects on a normal machine, but note it does
+    not work inside restricted sandboxes that block process pipes.
     """
     if scan_pii is None:
         scan_pii = include_pii
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled("Scan cancelled by user.")
 
     def _emit(message: str, done: int = 0, total: int = 0) -> None:
         if progress is not None:
@@ -999,47 +1071,116 @@ def scan_project(root_dir: Path, include_tests: bool = False,
     files_scanned = 0
     snippet_by_symbol: dict[tuple, str] = {}
 
-    parser_cache: dict[str, Any] = {}
-
-    def get_parser_for(language: str) -> Any:
-        if language not in parser_cache:
-            lang = _get_language(language)
-            parser = _TreeSitterParser(lang)
-            parser_cache[language] = parser
-        return parser_cache[language]
-
     # ------------------------------------------------------------------ #
-    # Phase 1: dead code (declarations, references, imports)
+    # Phase 1: dead code (declarations, references, imports) — parallel
     # ------------------------------------------------------------------ #
     if scan_dead_code:
         phase_index += 1
         _emit(f"Phase {phase_index}/{active_phases}: analyzing declarations & references…",
               0, total_files)
-        for idx, path in enumerate(files, start=1):
-            relpath = str(path.relative_to(root_dir))
-            language = LANGUAGES.get(path.suffix.lower())
-            if language is None:
-                continue
 
-            _emit(f"Scanning {relpath}", idx, total_files)
+        # Only files with a known language need AST analysis in this phase.
+        ast_files = [
+            (path, LANGUAGES[path.suffix.lower()])
+            for path in files
+            if path.suffix.lower() in LANGUAGES
+        ]
+
+        if max_workers <= 0:
+            max_workers = min(32, (os.cpu_count() or 4))
+
+        if max_workers > 1 and len(ast_files) > 1:
+            Executor = ProcessPoolExecutor if use_multiprocessing else ThreadPoolExecutor
+            # ProcessPool needs args as separate parallel iterables via map;
+            # ThreadPool accepts submit(kwargs). Use a small helper to keep the
+            # merge path identical for both.
             try:
-                source = path.read_bytes()
-                parser = get_parser_for(language)
-                tree = parser.parse(source)
-            except Exception as exc:
-                print(f"Warning: could not parse {path}: {exc}", file=sys.stderr)
-                continue
-
-            files_scanned += 1
-            syms = declaration_symbols(tree.root_node, source, language, relpath)
-            all_symbols.extend(syms)
-            for s in syms:
-                snippet_by_symbol[s.key] = _line_snippet(source, s.line)
-            global_refs.update(identifier_references(tree.root_node, source, language))
-            framework_symbols.update(collect_framework_symbols(tree.root_node, source, language))
-            import_findings.extend(
-                detect_unused_imports(tree.root_node, source, language, relpath)
-            )
+                with Executor(max_workers=max_workers) as pool:
+                    if use_multiprocessing:
+                        # map over zipped iterables of the three args
+                        futures = pool.map(
+                            _analyze_file,
+                            [p for p, _ in ast_files],
+                            [root_dir] * len(ast_files),
+                            [l for _, l in ast_files],
+                            chunksize=max(1, len(ast_files) // (max_workers * 4)),
+                        )
+                        done_count = 0
+                        for result in futures:
+                            _check_cancel()
+                            done_count += 1
+                            path = ast_files[done_count - 1][0]
+                            relpath = str(path.relative_to(root_dir))
+                            _emit(f"Scanning {relpath}", done_count, len(ast_files))
+                            if result is None:
+                                continue
+                            syms, snippet_map, refs, framework, imports = result
+                            files_scanned += 1
+                            all_symbols.extend(syms)
+                            snippet_by_symbol.update(snippet_map)
+                            global_refs.update(refs)
+                            framework_symbols.update(framework)
+                            import_findings.extend(imports)
+                    else:
+                        future_map = {
+                            pool.submit(_analyze_file, path, root_dir, lang): path
+                            for path, lang in ast_files
+                        }
+                        done_count = 0
+                        for future in as_completed(future_map):
+                            _check_cancel()
+                            path = future_map[future]
+                            done_count += 1
+                            relpath = str(path.relative_to(root_dir))
+                            _emit(f"Scanning {relpath}", done_count, len(ast_files))
+                            try:
+                                result = future.result()
+                            except Exception as exc:
+                                print(f"Warning: could not parse {path}: {exc}", file=sys.stderr)
+                                continue
+                            if result is None:
+                                continue
+                            syms, snippet_map, refs, framework, imports = result
+                            files_scanned += 1
+                            all_symbols.extend(syms)
+                            snippet_by_symbol.update(snippet_map)
+                            global_refs.update(refs)
+                            framework_symbols.update(framework)
+                            import_findings.extend(imports)
+            except (PermissionError, OSError) as exc:
+                # Fall back to sequential if process pipes are blocked (sandbox).
+                _emit("Multiprocessing unavailable; falling back to sequential scan.",
+                      done_count if 'done_count' in dir() else 0, len(ast_files))
+                for idx, (path, language) in enumerate(ast_files, start=1):
+                    _check_cancel()
+                    relpath = str(path.relative_to(root_dir))
+                    _emit(f"Scanning {relpath}", idx, len(ast_files))
+                    result = _analyze_file(path, root_dir, language)
+                    if result is None:
+                        continue
+                    syms, snippet_map, refs, framework, imports = result
+                    files_scanned += 1
+                    all_symbols.extend(syms)
+                    snippet_by_symbol.update(snippet_map)
+                    global_refs.update(refs)
+                    framework_symbols.update(framework)
+                    import_findings.extend(imports)
+        else:
+            # Sequential fallback (small file set or single worker).
+            for idx, (path, language) in enumerate(ast_files, start=1):
+                _check_cancel()
+                relpath = str(path.relative_to(root_dir))
+                _emit(f"Scanning {relpath}", idx, len(ast_files))
+                result = _analyze_file(path, root_dir, language)
+                if result is None:
+                    continue
+                syms, snippet_map, refs, framework, imports = result
+                files_scanned += 1
+                all_symbols.extend(syms)
+                snippet_by_symbol.update(snippet_map)
+                global_refs.update(refs)
+                framework_symbols.update(framework)
+                import_findings.extend(imports)
 
     definitions_by_name: Counter[str] = Counter(s.name for s in all_symbols)
     # Count of definitions per (scope, name) for scoped symbols.
@@ -1133,21 +1274,25 @@ def scan_project(root_dir: Path, include_tests: bool = False,
     # ------------------------------------------------------------------ #
     commented: list[CommentedCodeFinding] = []
     if scan_commented:
+        _check_cancel()
         phase_index += 1
         _emit(f"Phase {phase_index}/{active_phases}: detecting commented-out code…",
               total_files, total_files)
-        commented = detect_commented_code_files(files, root_dir, include_tests, _emit)
+        commented = detect_commented_code_files(files, root_dir, include_tests,
+                                                 _emit, _check_cancel)
 
     # ------------------------------------------------------------------ #
     # Phase 3: PII & secrets
     # ------------------------------------------------------------------ #
     pii: list[PiiFinding] = []
     if scan_pii:
+        _check_cancel()
         phase_index += 1
         _emit(f"Phase {phase_index}/{active_phases}: scanning for PII & secrets…",
               total_files, total_files)
         from pii_detector import scan_directory
-        pii = scan_directory(root_dir, include_tests, mask=mask_pii, progress=_emit)
+        pii = scan_directory(root_dir, include_tests, mask=mask_pii,
+                             progress=_emit, cancel_check=_check_cancel)
 
     _emit("Scan complete.", total_files, total_files)
     return ScanResult(
