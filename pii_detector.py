@@ -32,7 +32,7 @@ from typing import Any, Iterable
 @dataclass
 class PiiFinding:
     category: str
-    evidence: str          # masked evidence text
+    evidence: str          # evidence text (masked or full, per scan option)
     file: str
     line: int
     column: int
@@ -40,6 +40,7 @@ class PiiFinding:
     severity: str = "Medium"
     remediation: str = "Remove from source; rotate the credential and store it in a secrets manager or environment variable."
     details: str = ""
+    raw: str = ""          # always the full, unmasked value (for the unmask toggle)
 
 
 # --------------------------------------------------------------------------- #
@@ -295,7 +296,7 @@ def _remediation_for(category: str) -> str:
 # --------------------------------------------------------------------------- #
 # Masking
 # --------------------------------------------------------------------------- #
-def mask(value: str, keep: int = 4) -> str:
+def mask_value(value: str, keep: int = 4) -> str:
     """Mask a secret, keeping the last `keep` characters visible."""
     value = value.strip()
     if len(value) <= keep:
@@ -326,8 +327,12 @@ def _shannon_entropy(value: str) -> float:
     )
 
 
-def detect_pii(source: str, relpath: str) -> list[PiiFinding]:
-    """Scan a single file's source text for PII/secrets."""
+def detect_pii(source: str, relpath: str, mask: bool = True) -> list[PiiFinding]:
+    """Scan a single file's source text for PII/secrets.
+
+    If `mask` is True, `evidence` is masked (last 4 chars visible) and the full
+    value is preserved in `raw`. If False, `evidence` holds the full value.
+    """
     findings: list[PiiFinding] = []
 
     def add(category: str, evidence: str, start: int, end: int,
@@ -335,7 +340,7 @@ def detect_pii(source: str, relpath: str) -> list[PiiFinding]:
         line, col = _line_col(source, start)
         findings.append(PiiFinding(
             category=category,
-            evidence=mask(evidence),
+            evidence=mask_value(evidence) if mask else evidence,
             file=relpath,
             line=line,
             column=col,
@@ -343,6 +348,7 @@ def detect_pii(source: str, relpath: str) -> list[PiiFinding]:
             severity=_severity_for(category),
             remediation=_remediation_for(category),
             details=details,
+            raw=evidence,
         ))
 
     # --- Aadhaar ---
@@ -487,11 +493,17 @@ def detect_pii(source: str, relpath: str) -> list[PiiFinding]:
     return unique
 
 
-def scan_directory(root_dir: Path, include_tests: bool = False) -> list[PiiFinding]:
-    """Scan every text-ish file under `root_dir` for PII/secrets."""
+def scan_directory(root_dir: Path, include_tests: bool = False,
+                   mask: bool = True, progress=None) -> list[PiiFinding]:
+    """Scan every text-ish file under `root_dir` for PII/secrets.
+
+    `progress` is an optional `progress(message, done, total)` callback used by
+    the GUI for live logging / ETA.
+    """
     from code_scanner import SKIP_DIRS, TEST_DIRS, TEXT_SUFFIXES
 
-    all_findings: list[PiiFinding] = []
+    # Pre-collect files so we can report progress accurately.
+    files: list[Path] = []
     for path in root_dir.rglob("*"):
         if not path.is_file():
             continue
@@ -501,12 +513,20 @@ def scan_directory(root_dir: Path, include_tests: bool = False) -> list[PiiFindi
             continue
         if path.suffix.lower() not in TEXT_SUFFIXES:
             continue
+        files.append(path)
+    files.sort()
+
+    all_findings: list[PiiFinding] = []
+    total = len(files)
+    for idx, path in enumerate(files, start=1):
+        relpath = str(path.relative_to(root_dir))
+        if progress is not None:
+            progress(f"Scanning for secrets: {relpath}", idx, total)
         try:
             source = path.read_text(encoding="utf-8", errors="replace")
         except Exception:
             continue
-        relpath = str(path.relative_to(root_dir))
-        all_findings.extend(detect_pii(source, relpath))
+        all_findings.extend(detect_pii(source, relpath, mask=mask))
     return all_findings
 
 

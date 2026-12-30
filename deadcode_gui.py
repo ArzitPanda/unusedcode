@@ -19,6 +19,7 @@ Features:
 from __future__ import annotations
 
 import threading
+import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ class DeadCodeGUI:
         self._build_controls()
         self._build_summary()
         self._build_tabs()
+        self._build_logs()
         self._build_statusbar()
 
     # ------------------------------------------------------------------ #
@@ -132,10 +134,13 @@ class DeadCodeGUI:
 
         self.include_tests_var = tk.BooleanVar(value=False)
         self.include_pii_var = tk.BooleanVar(value=True)
+        self.mask_pii_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Include test/spec directories",
                         variable=self.include_tests_var).pack(side="left")
         ttk.Checkbutton(opts, text="Scan for PII / secrets",
                         variable=self.include_pii_var).pack(side="left", padx=16)
+        ttk.Checkbutton(opts, text="Mask PII values in results",
+                        variable=self.mask_pii_var).pack(side="left", padx=16)
 
         self.scan_btn = ttk.Button(frame, text="▶  Scan Now",
                                    style="Accent.TButton", command=self._start_scan)
@@ -250,6 +255,73 @@ class DeadCodeGUI:
         tree.bind("<<TreeviewSelect>>", lambda e, t=tab: self._show_detail(t))
         return tab
 
+    def _build_logs(self) -> None:
+        """Live log panel + progress bar + ETA readout."""
+        panel = ttk.Frame(self.root, style="App.TFrame", padding=(16, 0))
+        panel.pack(fill="x")
+
+        header = ttk.Frame(panel, style="App.TFrame")
+        header.pack(fill="x")
+        ttk.Label(header, text="Activity Log", style="H.TLabel").pack(side="left")
+        self.eta_var = tk.StringVar(value="")
+        ttk.Label(header, textvariable=self.eta_var).pack(side="right")
+
+        self.progress = ttk.Progressbar(panel, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", pady=(4, 4))
+
+        # Scrollable log text widget
+        log_frame = tk.Frame(panel, bg="#0f1720")
+        log_frame.pack(fill="x")
+        self.log_text = tk.Text(log_frame, height=6, wrap="none", state="disabled",
+                                bg="#0f1720", fg="#d6e2f0", font=("Consolas", 9),
+                                relief="flat", highlightthickness=0, padx=10, pady=6)
+        log_sb = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_sb.set)
+        self.log_text.pack(side="left", fill="x", expand=True)
+        log_sb.pack(side="right", fill="y")
+
+    def _log(self, message: str) -> None:
+        """Append a timestamped line to the log panel (thread-safe via `after`)."""
+        ts = datetime.now().strftime("%H:%M:%S")
+        def _append() -> None:
+            self.log_text.config(state="normal")
+            self.log_text.insert("end", f"[{ts}] {message}\n")
+            self.log_text.see("end")
+            self.log_text.config(state="disabled")
+        self.root.after(0, _append)
+
+    def _update_progress(self, done: int, total: int) -> None:
+        """Update the progress bar and estimate time-to-completion (thread-safe)."""
+        def _set() -> None:
+            now = time.monotonic()
+            if total > 0 and done > 0:
+                pct = min(100, int(done / total * 100))
+                self.progress.config(value=pct)
+                elapsed = now - self._scan_started_at
+                if elapsed > 0:
+                    rate = done / elapsed                       # files/sec
+                    remaining = (total - done) / rate           # seconds
+                    eta = self._fmt_eta(remaining)
+                    self.eta_var.set(f"{done}/{total} files · ETA {eta}")
+                else:
+                    self.eta_var.set(f"{done}/{total} files")
+            elif total > 0:
+                self.progress.config(value=0)
+                self.eta_var.set(f"0/{total} files")
+        self.root.after(0, _set)
+
+    @staticmethod
+    def _fmt_eta(seconds: float) -> str:
+        if seconds < 1:
+            return "<1s"
+        if seconds < 60:
+            return f"{seconds:.0f}s"
+        m, s = divmod(int(seconds), 60)
+        if m < 60:
+            return f"{m}m {s}s"
+        h, m = divmod(m, 60)
+        return f"{h}h {m}m"
+
     def _build_statusbar(self) -> None:
         self.status_var = tk.StringVar(value="Ready. Select a project folder to begin.")
         bar = ttk.Frame(self.root, style="App.TFrame", padding=(16, 4))
@@ -277,14 +349,31 @@ class DeadCodeGUI:
         self.scan_btn.config(state="disabled", text="⏳ Scanning…")
         self.export_btn.config(state="disabled")
         self.html_btn.config(state="disabled")
-        self.status_var.set("Scanning… (this may take a moment)")
+        self.status_var.set("Scanning…")
+        self._log("Scan started.")
+        self.progress.config(value=0)
+        self.eta_var.set("")
+        self._scan_started_at = time.monotonic()
 
         include_tests = self.include_tests_var.get()
         include_pii = self.include_pii_var.get()
+        mask_pii = self.mask_pii_var.get()
+
+        def on_progress(message: str, done: int, total: int) -> None:
+            # Called from the worker thread; marshal to the UI thread.
+            if message:
+                self._log(message)
+            self._update_progress(done, total)
 
         def worker() -> None:
             try:
-                result = scan_project(root, include_tests, include_pii)
+                result = scan_project(
+                    root,
+                    include_tests,
+                    include_pii,
+                    mask_pii=mask_pii,
+                    progress=on_progress,
+                )
             except Exception as exc:
                 self.root.after(0, self._scan_error, exc)
                 return
@@ -296,6 +385,7 @@ class DeadCodeGUI:
     def _scan_error(self, exc: Exception) -> None:
         self.scan_btn.config(state="normal", text="▶  Scan Now")
         self.status_var.set("Scan failed.")
+        self._log(f"ERROR: {exc}")
         messagebox.showerror("Scan error", str(exc))
 
     def _scan_done(self, result: ScanResult) -> None:
@@ -304,9 +394,17 @@ class DeadCodeGUI:
         if result.dead_code or result.commented_code or result.pii:
             self.export_btn.config(state="normal")
             self.html_btn.config(state="normal")
+        elapsed = time.monotonic() - self._scan_started_at
         self.status_var.set(
             f"Done at {datetime.now().strftime('%H:%M:%S')} — "
-            f"{result.files_scanned} files scanned"
+            f"{result.files_scanned} files scanned in {self._fmt_eta(elapsed)}"
+        )
+        self.progress.config(value=100)
+        self.eta_var.set(f"Completed in {self._fmt_eta(elapsed)}")
+        self._log(
+            f"Scan finished: {len(result.dead_code)} dead code, "
+            f"{len(result.commented_code)} commented, "
+            f"{len(result.pii)} PII findings."
         )
         self._populate(result)
 

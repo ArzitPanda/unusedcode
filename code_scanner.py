@@ -828,10 +828,125 @@ def _strip_comment(text: str, symbols: tuple[str, str | None]) -> str:
     return text.strip()
 
 
+def _detect_commented_code_in_file(path: Path, root_dir: Path,
+                                   relpath: str) -> list[CommentedCodeFinding]:
+    """Find commented-out code in a single file. Returns findings for it."""
+    findings: list[CommentedCodeFinding] = []
+    suffix = path.suffix.lower()
+    if suffix not in _COMMENT_SYMBOLS:
+        return findings
+    try:
+        source = path.read_bytes()
+        lines = source.decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return findings
+
+    symbols = _COMMENT_SYMBOLS[suffix]
+    in_block = False
+    block_start = 0
+    block_lines: list[str] = []
+    block_code_score = 0
+
+    def flush_block(end_line: int) -> None:
+        nonlocal block_lines, block_code_score
+        if len(block_lines) >= 1 and block_code_score >= 1:
+            snippet = "\n".join(block_lines[:20])
+            findings.append(CommentedCodeFinding(
+                file=relpath,
+                line=block_start,
+                end_line=end_line,
+                snippet=snippet,
+                reason="Commented-out code block detected (multi-line).",
+            ))
+        block_lines = []
+        block_code_score = 0
+
+    for idx, raw in enumerate(lines, start=1):
+        stripped = raw.strip()
+        line_comment, block_start_sym = symbols
+
+        # Single-line comment containing code
+        if stripped.startswith(line_comment):
+            body = stripped[len(line_comment):].strip()
+            if body and _looks_like_code(body):
+                # skip pure TODO/FIXME markers with no code
+                if body.upper().startswith(("TODO", "FIXME", "NOTE", "HACK")) and len(body) < 40:
+                    continue
+                findings.append(CommentedCodeFinding(
+                    file=relpath,
+                    line=idx,
+                    end_line=idx,
+                    snippet=body[:240],
+                    reason="Commented-out single-line code.",
+                ))
+            continue
+
+        # Block comment handling (/* ... */, ''' ... ''', =begin ... =end)
+        if block_start_sym and block_start_sym in stripped:
+            if not in_block:
+                in_block = True
+                block_start = idx
+                block_lines = []
+                block_code_score = 0
+            # content after opener on same line
+            after = stripped.split(block_start_sym, 1)[1]
+            block_lines.append(after)
+            if _looks_like_code(after):
+                block_code_score += 1
+            continue
+
+        if in_block:
+            ends = {"/*": "*/", "'''": "'''", '"""': '"""', "<#": "#>",
+                    "=begin": "=end"}
+            end_sym = ends.get(block_start_sym)
+            if end_sym and end_sym in stripped:
+                before = stripped.split(end_sym, 1)[0]
+                if before:
+                    block_lines.append(before)
+                    if _looks_like_code(before):
+                        block_code_score += 1
+                flush_block(idx)
+                in_block = False
+            else:
+                block_lines.append(stripped)
+                if _looks_like_code(stripped):
+                    block_code_score += 1
+            continue
+
+    if in_block:
+        flush_block(len(lines))
+
+    return findings
+
+
+def detect_commented_code_files(files: list[Path], root_dir: Path,
+                                include_tests: bool,
+                                progress=None) -> list[CommentedCodeFinding]:
+    """Detect commented code across a pre-collected `files` list (with progress)."""
+    findings: list[CommentedCodeFinding] = []
+    total = len(files)
+    for idx, path in enumerate(files, start=1):
+        relpath = str(path.relative_to(root_dir))
+        if progress is not None:
+            progress(f"Checking comments: {relpath}", idx, total)
+        findings.extend(_detect_commented_code_in_file(path, root_dir, relpath))
+    findings.sort(key=lambda f: (f.file, f.line))
+    return findings
+
+
 def detect_commented_code(root_dir: Path, include_tests: bool) -> list[CommentedCodeFinding]:
     """Find commented-out code blocks by scanning source files textually."""
-    findings: list[CommentedCodeFinding] = []
+    files = _collect_source_files(root_dir, include_tests)
+    return detect_commented_code_files(files, root_dir, include_tests)
 
+
+# --------------------------------------------------------------------------- #
+# Top-level scan
+# --------------------------------------------------------------------------- #
+def _collect_source_files(root_dir: Path, include_tests: bool) -> list[Path]:
+    """Return the list of source files to scan (language/comment/PII files),
+    in a stable order, excluding dependency/test/build directories."""
+    files: list[Path] = []
     for path in root_dir.rglob("*"):
         if not path.is_file():
             continue
@@ -839,101 +954,29 @@ def detect_commented_code(root_dir: Path, include_tests: bool) -> list[Commented
             continue
         if not include_tests and any(part.lower() in TEST_DIRS for part in path.parts):
             continue
-        suffix = path.suffix.lower()
-        if suffix not in _COMMENT_SYMBOLS:
+        if path.suffix.lower() not in TEXT_SUFFIXES:
             continue
-        try:
-            source = path.read_bytes()
-            lines = source.decode("utf-8", errors="replace").splitlines()
-        except Exception:
-            continue
-
-        symbols = _COMMENT_SYMBOLS[suffix]
-        relpath = str(path.relative_to(root_dir))
-        in_block = False
-        block_start = 0
-        block_lines: list[str] = []
-        block_code_score = 0
-
-        def flush_block(end_line: int) -> None:
-            nonlocal block_lines, block_code_score
-            if len(block_lines) >= 1 and block_code_score >= 1:
-                snippet = "\n".join(block_lines[:20])
-                findings.append(CommentedCodeFinding(
-                    file=relpath,
-                    line=block_start,
-                    end_line=end_line,
-                    snippet=snippet,
-                    reason="Commented-out code block detected (multi-line).",
-                ))
-            block_lines = []
-            block_code_score = 0
-
-        for idx, raw in enumerate(lines, start=1):
-            stripped = raw.strip()
-            line_comment, block_start_sym = symbols
-
-            # Single-line comment containing code
-            if stripped.startswith(line_comment):
-                body = stripped[len(line_comment):].strip()
-                if body and _looks_like_code(body):
-                    # skip pure TODO/FIXME markers with no code
-                    if body.upper().startswith(("TODO", "FIXME", "NOTE", "HACK")) and len(body) < 40:
-                        continue
-                    findings.append(CommentedCodeFinding(
-                        file=relpath,
-                        line=idx,
-                        end_line=idx,
-                        snippet=body[:240],
-                        reason="Commented-out single-line code.",
-                    ))
-                continue
-
-            # Block comment handling (/* ... */, ''' ... ''', =begin ... =end)
-            if block_start_sym and block_start_sym in stripped:
-                if not in_block:
-                    in_block = True
-                    block_start = idx
-                    block_lines = []
-                    block_code_score = 0
-                # content after opener on same line
-                after = stripped.split(block_start_sym, 1)[1]
-                block_lines.append(after)
-                if _looks_like_code(after):
-                    block_code_score += 1
-                continue
-
-            if in_block:
-                # look for block end (simplified: "*/", "'''", '"'"'"', "=end")
-                ends = {"/*": "*/", "'''": "'''", '"""': '"""', "<#": "#>",
-                        "=begin": "=end"}
-                end_sym = ends.get(block_start_sym)
-                if end_sym and end_sym in stripped:
-                    before = stripped.split(end_sym, 1)[0]
-                    if before:
-                        block_lines.append(before)
-                        if _looks_like_code(before):
-                            block_code_score += 1
-                    flush_block(idx)
-                    in_block = False
-                else:
-                    block_lines.append(stripped)
-                    if _looks_like_code(stripped):
-                        block_code_score += 1
-                continue
-
-        if in_block:
-            flush_block(len(lines))
-
-    findings.sort(key=lambda f: (f.file, f.line))
-    return findings
+        files.append(path)
+    files.sort()
+    return files
 
 
-# --------------------------------------------------------------------------- #
-# Top-level scan
-# --------------------------------------------------------------------------- #
 def scan_project(root_dir: Path, include_tests: bool = False,
-                 include_pii: bool = True) -> ScanResult:
+                 include_pii: bool = True, mask_pii: bool = True,
+                 progress=None) -> ScanResult:
+    """Scan a project for dead code, commented code and PII.
+
+    `progress` is an optional callable `progress(message: str, done: int,
+    total: int)` invoked as scanning advances, used for live logs + ETA.
+    """
+    def _emit(message: str, done: int = 0, total: int = 0) -> None:
+        if progress is not None:
+            progress(message, done, total)
+
+    files = _collect_source_files(root_dir, include_tests)
+    total_files = len(files)
+    _emit(f"Discovered {total_files} source file(s).", 0, total_files)
+
     all_symbols: list[Symbol] = []
     global_refs: Counter[tuple[str, str]] = Counter()
     framework_symbols: set[str] = set()
@@ -950,18 +993,16 @@ def scan_project(root_dir: Path, include_tests: bool = False,
             parser_cache[language] = parser
         return parser_cache[language]
 
-    for path in root_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        if not include_tests and any(part.lower() in TEST_DIRS for part in path.parts):
-            continue
-
+    _emit("Phase 1/3: analyzing declarations & references…", 0, total_files)
+    for idx, path in enumerate(files, start=1):
+        relpath = str(path.relative_to(root_dir))
         language = LANGUAGES.get(path.suffix.lower())
-        if not language:
+        if language is None:
+            # Not an AST-scannable language (e.g. .yml/.json); still counted
+            # for the overall file set, but skipped in this phase.
             continue
 
+        _emit(f"Scanning {relpath}", idx, total_files)
         try:
             source = path.read_bytes()
             parser = get_parser_for(language)
@@ -971,7 +1012,6 @@ def scan_project(root_dir: Path, include_tests: bool = False,
             continue
 
         files_scanned += 1
-        relpath = str(path.relative_to(root_dir))
         syms = declaration_symbols(tree.root_node, source, language, relpath)
         all_symbols.extend(syms)
         # capture snippet per symbol location
@@ -988,26 +1028,39 @@ def scan_project(root_dir: Path, include_tests: bool = False,
     definitions_by_scope_name: Counter[tuple[str, str]] = Counter(
         (s.scope, s.name) for s in all_symbols if s.scope
     )
+    # Total occurrences of each name across ALL scopes (ignoring scope).
+    occurrences_by_name: Counter[str] = Counter()
+    for (_scope, name), count in global_refs.items():
+        occurrences_by_name[name] += count
+
     findings: list[DeadCodeFinding] = []
+
+    # Symbol kinds that are commonly invoked/referenced through an object
+    # receiver (`obj.method()`, `this.field`, `obj.field`) whose declaring type
+    # cannot be resolved statically, OR whose references naturally live in a
+    # different (method) scope than their declaration. For these we fall back to
+    # a name-wide match so we don't false-positive on cross-scope access.
+    RECEIVER_KINDS = {"method", "function", "constructor", "field"}
 
     for symbol in all_symbols:
         if symbol.name in framework_symbols:
             continue
 
         # Scope-aware reference resolution:
-        #   * scoped symbol (scope != "") -> used if a reference matches
-        #     (scope, name) in the same scope.
-        #   * unscoped symbol (scope == "") -> used if any reference to `name`
-        #     exists in any scope.
-        if symbol.scope:
+        #   * methods/functions/constructors -> used if the name is referenced
+        #     in ANY scope (receiver type is unknown at the call site).
+        #   * other scoped symbols (field/local/parameter/variable/class) ->
+        #     used only if a reference matches the exact (scope, name).
+        #   * unscoped symbols -> used if any reference to `name` exists.
+        if symbol.kind in RECEIVER_KINDS:
+            occurrences = occurrences_by_name[symbol.name]
+            refs = max(0, occurrences - definitions_by_name[symbol.name])
+        elif symbol.scope:
             occurrences = global_refs[(symbol.scope, symbol.name)]
             defs_in_scope = definitions_by_scope_name[(symbol.scope, symbol.name)]
             refs = max(0, occurrences - defs_in_scope)
         else:
-            occurrences = sum(
-                count for (scope, name), count in global_refs.items()
-                if name == symbol.name
-            )
+            occurrences = occurrences_by_name[symbol.name]
             refs = max(0, occurrences - definitions_by_name[symbol.name])
 
         if refs > 0 or is_likely_entry_point(symbol):
@@ -1052,13 +1105,16 @@ def scan_project(root_dir: Path, include_tests: bool = False,
     findings.extend(import_findings)
     findings.sort(key=lambda f: (f.language, f.file, f.line, f.name))
 
-    commented = detect_commented_code(root_dir, include_tests)
+    _emit("Phase 2/3: detecting commented-out code…", total_files, total_files)
+    commented = detect_commented_code_files(files, root_dir, include_tests, _emit)
 
     pii: list[PiiFinding] = []
     if include_pii:
+        _emit("Phase 3/3: scanning for PII & secrets…", total_files, total_files)
         from pii_detector import scan_directory
-        pii = scan_directory(root_dir, include_tests)
+        pii = scan_directory(root_dir, include_tests, mask=mask_pii, progress=_emit)
 
+    _emit("Scan complete.", total_files, total_files)
     return ScanResult(
         dead_code=findings,
         commented_code=commented,
