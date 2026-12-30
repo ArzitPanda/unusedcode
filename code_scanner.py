@@ -58,6 +58,15 @@ PII_EXTRA_SUFFIXES = {
     ".yml", ".yaml", ".json", ".xml", ".properties", ".env", ".conf",
     ".config", ".ini", ".toml", ".sql", ".sh", ".ps1", ".kt", ".cs",
     ".php", ".c", ".h", ".cpp", ".hpp", ".swift", ".md", ".txt",
+    ".jsp", ".jspx", ".tag", ".jspf",  # Java server pages (embedded code)
+    ".html", ".htm", ".css",          # web assets (may embed secrets)
+}
+
+# Individual filenames that are build/dependency metadata — never scanned.
+SKIP_FILENAMES = {
+    "ivy.xml", "ivysettings.xml", "build.xml", "build.gradle",
+    ".classpath", ".project", "pom.xml", "settings.gradle",
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
 }
 
 TEXT_SUFFIXES = set(LANGUAGES.keys()) | PII_EXTRA_SUFFIXES
@@ -75,12 +84,14 @@ SKIP_DIRS = {
     "__pycache__", ".venv", "venv", "env", ".env", "site-packages",
     ".eggs", "*.egg-info", ".tox", ".nox", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", ".pytype", "pip-wheel-metadata",
-    # JVM build
-    "target", ".gradle", ".mvn", "gradle",
+    # JVM / Maven / Gradle / Ivy build & dependency output
+    "target", ".gradle", ".mvn", "gradle", "classes", "ivy-lib", "libs",
+    # Eclipse project metadata (do not scan IDE settings)
+    ".settings", ".metadata",
     # .NET / C#
     "bin", "obj", "packages",
     # Go
-    ".glide", "vendor",
+    ".glide",
     # Ruby
     ".bundle",
     # IDEs / editors
@@ -112,6 +123,17 @@ JAXRS_ANNOTATIONS = {
 
 TEST_ANNOTATIONS = {"Test", "BeforeEach", "AfterEach", "BeforeAll", "AfterAll",
                     "ParameterizedTest", "TestFactory", "Disabled"}
+
+# Java EE / Jakarta Servlet lifecycle methods — invoked by the servlet container
+# (not by direct call sites), so they must never be reported as dead code.
+SERVLET_METHODS = {
+    "doGet", "doPost", "doPut", "doDelete", "doHead", "doOptions", "doTrace",
+    "service", "init", "destroy",
+}
+
+SERVLET_ANNOTATIONS = {
+    "WebServlet", "WebFilter", "WebListener", "WebInitParam", "MultipartConfig",
+}
 
 ANGULAR_DECORATORS = {
     "Component", "Directive", "Pipe", "Injectable", "NgModule", "Input",
@@ -647,7 +669,8 @@ def detect_unused_imports(root: Any, source: bytes, language: str, relpath: str)
 def is_likely_entry_point(symbol: Symbol) -> bool:
     name = symbol.name
     if symbol.language == "java":
-        return name == "main"
+        # `main`, plus servlet lifecycle methods (container-managed entry points).
+        return name == "main" or name in SERVLET_METHODS
     if symbol.language in {"javascript", "typescript", "tsx"}:
         return name in {"main", "default"} or name in REACT_HOOKS
     if symbol.language == "python":
@@ -685,7 +708,8 @@ def collect_framework_symbols(root: Any, source: bytes, language: str) -> set[st
                        "method_declaration", "constructor_declaration", "field_declaration"}:
                 txt = annotations_on(node)
                 if any(n in txt for n in (SPRING_TYPE_ANNOTATIONS | SPRING_METHOD_ANNOTATIONS
-                                          | JAXRS_ANNOTATIONS | TEST_ANNOTATIONS)):
+                                          | JAXRS_ANNOTATIONS | TEST_ANNOTATIONS
+                                          | SERVLET_ANNOTATIONS)):
                     name_node = node.child_by_field_name("name")
                     if name_node is not None:
                         nm = identifier_name(name_node, source)
@@ -966,6 +990,8 @@ def _collect_source_files(root_dir: Path, include_tests: bool) -> list[Path]:
         if not path.is_file():
             continue
         if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        if path.name in SKIP_FILENAMES:
             continue
         if not include_tests and any(part.lower() in TEST_DIRS for part in path.parts):
             continue

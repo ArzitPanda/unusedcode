@@ -502,7 +502,7 @@ def scan_directory(root_dir: Path, include_tests: bool = False,
     the GUI for live logging / ETA. `cancel_check` is an optional zero-arg
     callable that raises when the user aborts the scan.
     """
-    from code_scanner import SKIP_DIRS, TEST_DIRS, TEXT_SUFFIXES
+    from code_scanner import SKIP_DIRS, SKIP_FILENAMES, TEST_DIRS, TEXT_SUFFIXES
 
     # Pre-collect files so we can report progress accurately.
     files: list[Path] = []
@@ -510,6 +510,8 @@ def scan_directory(root_dir: Path, include_tests: bool = False,
         if not path.is_file():
             continue
         if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        if path.name in SKIP_FILENAMES:
             continue
         if not include_tests and any(part.lower() in TEST_DIRS for part in path.parts):
             continue
